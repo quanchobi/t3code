@@ -14,7 +14,8 @@ import type {
 import { resolveThreadListRowStatus } from "@t3tools/client-runtime/state/thread-status";
 import { EnvironmentId, type MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import { DEFAULT_RUNTIME_MODE } from "@t3tools/contracts/providerPolicy";
+import { DEFAULT_RUNTIME_MODE, type RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
 
 import type { AppRouter } from "../router";
@@ -22,6 +23,7 @@ import { appAtomRegistry } from "../rpc/atomRegistry";
 import { readProjects, readThreadShells, subscribeProjects, useProjects } from "../state/entities";
 import { newMessageId, newThreadId } from "../lib/utils";
 import { resolveNewThreadModelSelectionFor } from "../lib/seedDraftModelSelection";
+import { readEnvironment } from "../state/environments";
 import { environmentThreadShells, threadEnvironment } from "../state/threads";
 import { hasLiveOperateGrant } from "../state/use-orchestration-command";
 import { buildThreadRouteParams } from "../threadRoutes";
@@ -124,6 +126,7 @@ export function toStartTurnInput(
     readonly threadId: ThreadId;
     readonly messageId: MessageId;
     readonly modelSelection: ModelSelection;
+    readonly runtimeMode: RuntimeMode;
     readonly workspaceRoot: string;
     readonly now: string;
   },
@@ -135,7 +138,7 @@ export function toStartTurnInput(
     threadId: ctx.threadId,
     message: { messageId: ctx.messageId, role: "user", text: input.message, attachments: [] },
     modelSelection: ctx.modelSelection,
-    runtimeMode: DEFAULT_RUNTIME_MODE,
+    runtimeMode: ctx.runtimeMode,
     interactionMode,
     dispatchMode: "start",
     createdAt: ctx.now,
@@ -144,7 +147,7 @@ export function toStartTurnInput(
         projectId: ProjectId.make(input.projectId),
         title: input.title,
         modelSelection: ctx.modelSelection,
-        runtimeMode: DEFAULT_RUNTIME_MODE,
+        runtimeMode: ctx.runtimeMode,
         interactionMode,
         branch: existing?.branch ?? null,
         worktreePath: existing?.worktreePath ?? null,
@@ -183,6 +186,12 @@ export async function createPluginThread(
     projectId: ProjectId.make(input.projectId),
   });
   if (modelSelection === null) throw new Error("No model is configured for this project.");
+  // The project's default runtime mode, as a new thread from the composer gets it.
+  const settings = readEnvironment(environmentId)?.serverConfig?.settings;
+  const runtimeMode = settings
+    ? resolveProjectSettings(settings, ProjectId.make(input.projectId), project).settings
+        .defaultRuntimeMode
+    : DEFAULT_RUNTIME_MODE;
   const threadId = newThreadId();
   const result = await runAtomCommand(appAtomRegistry, threadEnvironment.startTurn, {
     environmentId,
@@ -190,6 +199,7 @@ export async function createPluginThread(
       threadId,
       messageId: newMessageId(),
       modelSelection,
+      runtimeMode,
       workspaceRoot: project.workspaceRoot,
       now: new Date().toISOString(),
     }),
