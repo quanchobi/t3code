@@ -181,6 +181,7 @@ import * as CheckpointStore from "./checkpointing/CheckpointStore.ts";
 import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.ts";
 import * as ServerConfig from "./config.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
+import * as PluginHost from "./plugins/PluginHost.ts";
 import * as HomeWidgets from "./homeWidgets.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
@@ -3563,6 +3564,7 @@ const layerWsRpc = (
         const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
         const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
         const taskFolders = yield* TaskFolders.TaskFolders;
+        const pluginHost = yield* PluginHost.PluginHost;
         const layoutCommandApprovalWrites =
           yield* LayoutCommandApprovalWrites.LayoutCommandApprovalWrites;
         const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
@@ -4831,6 +4833,9 @@ const layerWsRpc = (
             taskFolders.addRepository(input),
           [WS_METHODS.workspaceLayoutCommands]: (input) =>
             taskFolders.layoutCommands(input.projectId),
+          [WS_METHODS.pluginsList]: () => pluginHost.list,
+          [WS_METHODS.pluginsGetWebBundle]: (input) => pluginHost.getWebBundle(input.id),
+          [WS_METHODS.pluginsCall]: (input) => pluginHost.call(input),
           // The one place an approval is recorded: a person's client session, behind the scope.
           [WS_METHODS.workspaceApproveLayoutCommands]: (input) =>
             Effect.forEach(

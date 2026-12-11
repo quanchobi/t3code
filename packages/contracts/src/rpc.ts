@@ -140,6 +140,15 @@ import {
   AgentSessionScanError,
 } from "./agentSessions.ts";
 import {
+  PluginError,
+  PluginsCallInput,
+  PluginsCallResult,
+  PluginsGetWebBundleInput,
+  PluginsGetWebBundleResult,
+  PluginsListInput,
+  PluginsListResult,
+} from "./plugins.ts";
+import {
   AssetAccessError,
   AssetCreateUrlInput,
   AssetCreateUrlResult,
@@ -565,6 +574,9 @@ export const WS_METHODS = {
   workspaceTaskFolder: "workspace.taskFolder",
   workspaceAddTaskFolderRepository: "workspace.addTaskFolderRepository",
   workspaceLayoutCommands: "workspace.layoutCommands",
+  pluginsList: "plugins.list",
+  pluginsGetWebBundle: "plugins.getWebBundle",
+  pluginsCall: "plugins.call",
   workspaceApproveLayoutCommands: "workspace.approveLayoutCommands",
   filesystemGetMetadata: "filesystem.getMetadata",
   agentSessionsScan: "agentSessions.scan",
@@ -1969,6 +1981,24 @@ const WsWorkspaceLayoutCommandsRpc = Rpc.make(WS_METHODS.workspaceLayoutCommands
   error: Schema.Union([TaskFolderError, EnvironmentAuthorizationError]),
 });
 
+const WsPluginsListRpc = Rpc.make(WS_METHODS.pluginsList, {
+  payload: PluginsListInput,
+  success: PluginsListResult,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsPluginsGetWebBundleRpc = Rpc.make(WS_METHODS.pluginsGetWebBundle, {
+  payload: PluginsGetWebBundleInput,
+  success: PluginsGetWebBundleResult,
+  error: Schema.Union([PluginError, EnvironmentAuthorizationError]),
+});
+
+const WsPluginsCallRpc = Rpc.make(WS_METHODS.pluginsCall, {
+  payload: PluginsCallInput,
+  success: PluginsCallResult,
+  error: Schema.Union([PluginError, EnvironmentAuthorizationError]),
+});
+
 const WsWorkspaceApproveLayoutCommandsRpc = Rpc.make(WS_METHODS.workspaceApproveLayoutCommands, {
   payload: WorkspaceApproveLayoutCommandsInput,
   success: WorkspaceLayoutCommandsResult,
@@ -3001,6 +3031,9 @@ export const WsRpcGroup = RpcGroup.make(
   WsWorkspaceAddTaskFolderRepositoryRpc,
   WsWorkspaceLayoutCommandsRpc,
   WsWorkspaceApproveLayoutCommandsRpc,
+  WsPluginsListRpc,
+  WsPluginsGetWebBundleRpc,
+  WsPluginsCallRpc,
   WsFilesystemGetMetadataRpc,
   WsAgentSessionsScanRpc,
   WsAgentSessionsImportRpc,
