@@ -1,5 +1,6 @@
 import { isInPlaceReveal } from "../plugins/inPlaceReveal";
-import { PluginSlot } from "../plugins/PluginSlot";
+import { PluginSlot, usePluginSlotPresent } from "../plugins/PluginSlot";
+import { CollapsibleSectionHeader } from "./ui/collapsible-section-header";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { type M, msg, T, useGT, useMessages, plural, part } from "gt-react";
 import { useSearchQueryHistoryStore } from "../searchQueryHistoryStore";
@@ -236,6 +237,7 @@ import {
   useThreadJumpHintsVisible,
   type SidebarListItem,
   type SidebarSection,
+  resolveThreadsSection,
 } from "./Sidebar.logic";
 import {
   createSidebarCollisionDetection,
@@ -1025,6 +1027,9 @@ function readRouteThreadKey(router: AnyRouter): string | null {
   return ref === null ? null : scopedThreadKey(ref);
 }
 
+// Whether the threads list is folded under its header (shown when a plugin adds a section).
+const THREADS_COLLAPSED_STORAGE_KEY = "t3code:sidebar:threads-collapsed";
+
 export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReveal }) {
   const gt = useGT();
   const messages = useMessages();
@@ -1221,6 +1226,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     if (isMobile) setOpenMobile(false);
     openCommandPalette({ open: "add-project" });
   });
+  const hasPluginSections = usePluginSlotPresent("sidebar.sections");
+  const [threadsCollapsed, setThreadsCollapsed] = useLocalStorage(
+    THREADS_COLLAPSED_STORAGE_KEY,
+    false,
+    Schema.Boolean,
+  );
   const routeThreadRef = resolveActiveThreadRouteRef(
     routeTarget,
     routeDraftThread,
@@ -1252,6 +1263,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const isSearchingThreads = threadSearchQuery.trim().length > 0;
   const showRecentSearches = searchFocused && !isSearchingThreads && recentSearches.length > 0;
   const showThreadList = !isSearchingThreads && !showRecentSearches;
+  const threadsSection = resolveThreadsSection({
+    hasPluginSections,
+    isSearching: isSearchingThreads || showRecentSearches,
+    collapsed: threadsCollapsed,
+  });
   const allThreads = useQuietThreadShells(isSearchingThreads);
   const threads =
     excludedEnvironmentIds.size === 0
@@ -3935,7 +3951,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         }
       >
         <PluginSlot name="sidebar.sections" />
-        <SidebarGroup className="flex-1" role="presentation">
+        {threadsSection.showHeader ? (
+          <SidebarGroup>
+            <CollapsibleSectionHeader
+              expanded={!threadsSection.hidden}
+              tone="emphasized"
+              onClick={() => setThreadsCollapsed(!threadsCollapsed)}
+            >
+              {messages(msg("Threads"))}
+            </CollapsibleSectionHeader>
+          </SidebarGroup>
+        ) : null}
+        <SidebarGroup
+          className={cn("flex-1", threadsSection.hidden && "hidden")}
+          role="presentation"
+        >
           {showRecentSearches ? (
             <>
               <SidebarRecentSearches
