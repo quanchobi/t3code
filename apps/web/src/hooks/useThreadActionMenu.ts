@@ -3,7 +3,7 @@ import {
   runPluginThreadAction,
   withPluginThreadActions,
 } from "../plugins/threadActions";
-import { toPluginThread } from "../plugins/threadsApi";
+import { liveDriverOf, toPluginThread } from "../plugins/threadsApi";
 import {
   joinableGroups,
   openThreadGroupDialog,
@@ -174,7 +174,7 @@ export function useThreadActionMenu(input: {
     const groups = joinableGroups([thread]);
     // The menu item the user reads decides the action, also when the pop-out closes meanwhile.
     const wasPoppedOut = isThreadPoppedOut(threadRef);
-    const pluginThread = toPluginThread(thread);
+    const pluginThread = toPluginThread(thread, liveDriverOf(thread.environmentId));
     const items = withPluginThreadActions(
       buildThreadActionMenuItems(
         {
