@@ -287,6 +287,8 @@ export const lintIgnorePatterns = [
   "apps/mobile/uniwind-types.d.ts",
   // These re-export nitrogen output, which exists only after a native prepare.
   "apps/mobile-nitro/Modules/**/*.nitro.ts",
+  // A standalone plugin project with its own dependencies, type checked by its own build.
+  "examples/plugins-src/**",
 ];
 
 // Registered always so a disable comment for intentional English counts as used.
