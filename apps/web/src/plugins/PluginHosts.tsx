@@ -7,6 +7,7 @@ import type { CommandPaletteActionItem } from "../components/CommandPalette.logi
 import { WorkspacePageContainer } from "../components/WorkspacePageContainer";
 import { toastManager } from "../components/ui/toast";
 import { useEnvironments } from "../state/environments";
+import { pluginsPaused, pluginsStarted } from "./pause";
 import { PluginErrorBoundary, PluginSlot } from "./PluginSlot";
 import {
   type PluginCommand,
@@ -14,8 +15,8 @@ import {
   pluginCommandsStore,
   pluginPagesStore,
 } from "./registry";
-import { pluginsGetWebBundle, pluginsList, requestPluginRpc } from "./rpc";
-import { readStoredPlugins, updateStoredSettings, writeStoredPlugin } from "./storage";
+import { fetchServerVersion, pluginsList, requestPluginRpc } from "./rpc";
+import { changeStoredPlugin, readStoredPlugins, updateStoredSettings } from "./storage";
 
 async function runPluginCommand(command: PluginCommand): Promise<void> {
   try {
@@ -98,6 +99,8 @@ export function PluginRuntimeHost() {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- listens for plugin shortcuts on the window for the life of the app
   useEffect(() => {
+    // The app is on screen with its plugins: their start did not freeze it.
+    pluginsStarted();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.repeat) return;
       const command = pluginCommandsStore
@@ -162,7 +165,7 @@ export function PluginAutoUpdateHost() {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- checks each newly connected environment once for newer bundles and settings of enabled plugins
   useEffect(() => {
-    if (connected === "") return;
+    if (connected === "" || pluginsPaused()) return;
     let cancelled = false;
     for (const environmentId of connected.split(" ")) {
       void (async () => {
@@ -177,18 +180,13 @@ export function PluginAutoUpdateHost() {
           if (current === undefined || cancelled) continue;
           await updateStoredSettings(entry.key, current.settings);
           if (!entry.autoUpdate || !current.webHash || current.webHash === entry.hash) continue;
-          const bundle = await requestPluginRpc(pluginsGetWebBundle, environmentId, {
-            id: entry.pluginId,
-          });
-          await writeStoredPlugin({
-            ...entry,
-            name: current.name,
-            version: current.version,
-            hash: bundle.hash,
-            code: bundle.code,
-            settings: current.settings,
-          });
-          updated.push(current.name);
+          const newer = await fetchServerVersion(environmentId, current);
+          const replaced = await changeStoredPlugin(entry.key, (now) =>
+            now.enabled && now.autoUpdate && now.hash === entry.hash
+              ? { ...now, ...newer }
+              : undefined,
+          );
+          if (replaced) updated.push(current.name);
         }
         if (updated.length > 0 && !cancelled) {
           const m = await getMessages();

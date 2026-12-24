@@ -30,6 +30,8 @@ import { ThreadWorkspaceDialogHost } from "../components/chat/ThreadWorkspaceDia
 import { ConfirmDialogHost } from "../components/ConfirmDialogHost";
 import { WorktreeLayoutApprovalDialogHost } from "../components/WorktreeLayoutApprovalDialogHost";
 import { PluginAutoUpdateHost, PluginRuntimeHost } from "../plugins/PluginHosts";
+import { pausePlugins } from "../plugins/pause";
+import { activePluginsStore } from "../plugins/registry";
 import { DevReplayHost } from "../components/DevReplayHost";
 import { FirstRunGate } from "../components/onboarding/FirstRunGate";
 import { ConnectOnboardingDialogHost } from "../components/cloud/ConnectOnboardingDialogHost";
@@ -305,6 +307,11 @@ function RootRouteErrorView({ error }: ErrorComponentProps) {
         {restoreBundledFrontend ? (
           <Button size="sm" variant="outline" onClick={() => void restoreBundledFrontend()}>
             <T>Use bundled frontend</T>
+          </Button>
+        ) : null}
+        {activePluginsStore.get().length > 0 ? (
+          <Button size="sm" variant="outline" onClick={pausePlugins}>
+            <T>Reload without plugins</T>
           </Button>
         ) : null}
         <CopyErrorButton report={report} />

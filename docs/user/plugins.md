@@ -16,6 +16,15 @@ When this device is connected to several environments, pick one at the top of **
 
 Installing, pulling and uninstalling need the **terminal** permission on that server, since a plugin's code runs there.
 
+## If a plugin breaks the window
+
+- On the error screen, choose **Reload without plugins**.
+- If the page is blank, press `Cmd+Option+Shift+P` (macOS) or `Ctrl+Alt+Shift+P` (Windows/Linux).
+- If the page is stuck, reload it. If it froze as it opened, it comes back without plugins. If not, press the shortcut before it freezes again.
+- In a browser, adding `?plugins=off` to T3 Code's address does the same.
+
+Plugins then stay off in that tab. Turn off the broken one in **Settings → Plugins**, and choose **Turn plugins back on**.
+
 ## Write a plugin
 
 A plugin is a folder with a `t3-plugin.json`:

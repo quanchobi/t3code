@@ -5,9 +5,10 @@ import { T, useGT, Var } from "gt-react";
 import { RefreshCwIcon, RotateCcwIcon } from "lucide-react";
 import { Fragment, useState, useSyncExternalStore } from "react";
 
+import { pluginsPaused, resumePlugins } from "../../plugins/pause";
 import { activePluginsStore } from "../../plugins/registry";
 import {
-  pluginsGetWebBundle,
+  fetchServerVersion,
   pluginsInstall,
   pluginsListQuery,
   pluginsPull,
@@ -15,8 +16,8 @@ import {
   requestPluginRpc,
 } from "../../plugins/rpc";
 import {
+  changeStoredPlugin,
   deleteStoredPlugin,
-  type StoredPlugin,
   storedPluginKey,
   storedPluginsStore,
   writeStoredPlugin,
@@ -40,23 +41,15 @@ const settle = (work: () => Promise<void>): Promise<string | null> =>
     (error: unknown) => (error instanceof Error ? error.message : String(error)),
   );
 
-/** Stores the server's current bundle for this plugin, keeping the person's choices. */
-async function storeBundle(
-  environmentId: string,
-  plugin: PluginSummary,
-  choices: Pick<StoredPlugin, "enabled" | "autoUpdate">,
-): Promise<void> {
-  const bundle = await requestPluginRpc(pluginsGetWebBundle, environmentId, { id: plugin.id });
+/** The only way a plugin gets to run in this window: its person turned it on. */
+async function enablePlugin(environmentId: string, plugin: PluginSummary): Promise<void> {
   await writeStoredPlugin({
     key: storedPluginKey(environmentId, plugin.id),
     environmentId,
     pluginId: plugin.id,
-    name: plugin.name,
-    version: plugin.version,
-    hash: bundle.hash,
-    code: bundle.code,
-    settings: plugin.settings,
-    ...choices,
+    enabled: true,
+    autoUpdate: false,
+    ...(await fetchServerVersion(environmentId, plugin)),
   });
 }
 
@@ -74,6 +67,7 @@ export function PluginsSettingsPanel() {
   const stored = useSyncExternalStore(storedPluginsStore.subscribe, storedPluginsStore.get);
   const active = useSyncExternalStore(activePluginsStore.subscribe, activePluginsStore.get);
   const [reloadNeeded, setReloadNeeded] = useState(false);
+  const paused = pluginsPaused();
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -89,10 +83,14 @@ export function PluginsSettingsPanel() {
 
   const plugins = query.data?.plugins ?? [];
   const storedByKey = new Map(stored.map((entry) => [entry.key, entry]));
+  // What this device runs and the list above has no switch for. While that still loads this waits,
+  // except in a paused window, where the plugin that broke it must be within reach.
+  const listKnown = query.data !== null || query.error !== null || paused;
   const orphaned = stored.filter(
     (entry) =>
       entry.environmentId !== environmentId ||
-      (query.data !== null && !plugins.some((plugin) => plugin.id === entry.pluginId)),
+      (listKnown &&
+        !plugins.some((plugin) => plugin.id === entry.pluginId && plugin.webHash !== null)),
   );
 
   return (
@@ -129,10 +127,10 @@ export function PluginsSettingsPanel() {
                 </SelectPopup>
               </Select>
             ) : null}
-            {reloadNeeded ? (
-              <Button size="xs" onClick={() => window.location.reload()}>
+            {paused || reloadNeeded ? (
+              <Button size="xs" onClick={resumePlugins}>
                 <RotateCcwIcon />
-                <T>Reload to apply</T>
+                {paused ? <T>Turn plugins back on</T> : <T>Reload to apply</T>}
               </Button>
             ) : null}
             <Button
@@ -146,6 +144,12 @@ export function PluginsSettingsPanel() {
           </div>
         }
       >
+        {paused ? (
+          <SettingsRow
+            title={gt`Plugins are off in this window`}
+            description={gt`Their interface code does not run here until you turn plugins back on. If one of them broke the window, turn that one off first.`}
+          />
+        ) : null}
         {environmentId === null ? (
           <SettingsRow title={gt`Connect to a T3 Code server to manage its plugins.`} />
         ) : query.data === null && query.error !== null ? (
@@ -234,12 +238,10 @@ export function PluginsSettingsPanel() {
                               variant="outline"
                               disabled={busy !== null}
                               onClick={() =>
-                                void run(key, () =>
-                                  storeBundle(environmentId, plugin, {
-                                    enabled,
-                                    autoUpdate: entry?.autoUpdate ?? false,
-                                  }),
-                                )
+                                void run(key, async () => {
+                                  const newer = await fetchServerVersion(environmentId, plugin);
+                                  await changeStoredPlugin(key, (now) => ({ ...now, ...newer }));
+                                })
                               }
                             >
                               <T>Update</T>
@@ -252,7 +254,12 @@ export function PluginsSettingsPanel() {
                                 checked={entry.autoUpdate}
                                 disabled={busy !== null}
                                 onCheckedChange={(autoUpdate) =>
-                                  void run(key, () => writeStoredPlugin({ ...entry, autoUpdate }))
+                                  void run(key, async () => {
+                                    await changeStoredPlugin(key, (now) => ({
+                                      ...now,
+                                      autoUpdate,
+                                    }));
+                                  })
                                 }
                               />
                               <T>Auto-update</T>
@@ -265,10 +272,7 @@ export function PluginsSettingsPanel() {
                             onCheckedChange={(next) =>
                               void run(key, () =>
                                 next
-                                  ? storeBundle(environmentId, plugin, {
-                                      enabled: true,
-                                      autoUpdate: entry?.autoUpdate ?? false,
-                                    })
+                                  ? enablePlugin(environmentId, plugin)
                                   : deleteStoredPlugin(key),
                               )
                             }

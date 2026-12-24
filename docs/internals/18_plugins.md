@@ -4,11 +4,13 @@ How the plugin system fits the architecture, and the traps in it. The user guide
 
 ## Trust follows the code's location
 
-A plugin lives on a server (`~/.t3/plugins/<id>`). Its server module runs in the server process with no sandbox, like a workflow, so installing, pulling and uninstalling need `terminal:operate`. Its web bundle runs in a client's window, where it can read every connected environment's credentials, so a client runs only a bundle hash its person enabled on that device ([storage.ts](../../apps/web/src/plugins/storage.ts)), never whatever a server currently serves. Auto-update is a per-device opt-in that relaxes exactly that.
+A plugin lives on a server (`~/.t3/plugins/<id>`). Its server module runs in the server process with no sandbox, like a workflow, so installing, pulling and uninstalling need `terminal:operate`. Its web bundle runs in a client's window, where it can read every connected environment's credentials, so a client runs only a bundle hash its person enabled on that device ([storage.ts](../../apps/web/src/plugins/storage.ts)), never whatever a server currently serves. Auto-update is a per-device opt-in that relaxes exactly that. Only turning a plugin on creates its entry there; anything else changes the entry there is, so a page left open cannot bring back a plugin that another one turned off.
 
 ## Plugins run before the first render
 
 [boot.ts](../../apps/web/src/plugins/boot.ts) activates stored bundles from IndexedDB inside `main.tsx`'s startup, loading [runtime.ts](../../apps/web/src/plugins/runtime.ts) only when one is enabled, before any server connects, and the app waits for that at most 1.5 seconds. Anything a plugin needs during `activate` must come from the stored entry (hence the settings snapshot), not from an RPC. Bundles run as inline classic scripts because the desktop CSP allows `'unsafe-inline'` but not `eval` or `blob:` scripts.
+
+A stored bundle runs before anything can turn it off, so one that breaks the window would break it at every load, Settings included. [pause.ts](../../apps/web/src/plugins/pause.ts) is the way out: the crash screen's **Reload without plugins**, a shortcut for a page with nothing left to click, and `?plugins=off` all stop `bootPlugins` before it reads a bundle. So does a mark in `sessionStorage`, set before the bundles run and removed once the app has rendered or its page is left: a tab that still has it froze in between. Keep that check ahead of all plugin code. The tab remembers the pause in `sessionStorage`, and `?plugins=off` leaves the address at once: in the tab's history it would pause plugins again on the way back.
 
 ## Component overrides
 

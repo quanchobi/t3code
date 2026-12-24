@@ -1,10 +1,13 @@
 {
+  "5e52319629115114": "Recharger sans les plugins",
   "5b8d53a7d899f036": "Plugins mis à jour",
   "de6263c014f8cfad": "Rechargez la fenêtre pour utiliser les nouvelles versions.",
   "18f1e8702212dd5c": "Cette page de plugin n’est pas disponible. Activez son plugin dans les Réglages, puis rechargez.",
   "12f3d38a8b4605a8": "Impossible d’enregistrer ce réglage",
   "60b330d6c0b5f65c": "Plugins",
   "c1e6e5de235e1e3b": "Actualiser les plugins",
+  "50118b67da5eb984": "Les plugins sont désactivés dans cette fenêtre",
+  "c4839d05da78458d": "Leur code d’interface ne s’exécute pas ici tant que vous ne réactivez pas les plugins. Si l’un d’eux a cassé la fenêtre, désactivez-le d’abord.",
   "d463a2003eccf648": "Impossible de lister les plugins",
   "3cb57d1a946c5697": "Chargement des plugins…",
   "b103f7da35397008": "Aucun plugin installé",
@@ -23,6 +26,7 @@
     { "t": "code", "i": 1, "c": "~/.t3/plugins/<id>/" },
     " sur un serveur. Leur code serveur s’y exécute dès leur installation. Leur code d’interface s’exécute dans cette fenêtre, avec un accès complet à T3 Code, uniquement après que vous l’avez activé ici, et uniquement dans la version activée."
   ],
+  "c6c84209daa2a0d3": "Réactiver les plugins",
   "92246c6ed66fe3d4": "Recharger pour appliquer",
   "323cf842f9621e03": ["Dans cette fenêtre : ", { "i": 1, "v": "v" }],
   "b50dab506f5c0a57": ["Le serveur a la version ", { "i": 1, "v": "v" }, " ; vous avez activé ", { "i": 2, "v": "v" }, "."],

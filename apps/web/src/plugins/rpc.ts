@@ -1,4 +1,5 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { PluginSummary } from "@t3tools/contracts/plugins";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import {
   type AtomCommand,
@@ -23,7 +24,7 @@ export const pluginsList = createEnvironmentRpcCommand(connectionAtomRuntime, {
   tag: WS_METHODS.pluginsList,
 });
 
-export const pluginsGetWebBundle = createEnvironmentRpcCommand(connectionAtomRuntime, {
+const pluginsGetWebBundle = createEnvironmentRpcCommand(connectionAtomRuntime, {
   label: "plugins:get-web-bundle",
   tag: WS_METHODS.pluginsGetWebBundle,
 });
@@ -73,4 +74,13 @@ export async function requestPluginRpc<I, A, E>(
   );
   if (result._tag === "Success") return result.value;
   throw new Error(failureMessage(result.cause));
+}
+
+/** The server's version of a plugin's interface code, with what this device keeps beside it. */
+export async function fetchServerVersion(environmentId: string, plugin: PluginSummary) {
+  const { name, version, settings } = plugin;
+  const { hash, code } = await requestPluginRpc(pluginsGetWebBundle, environmentId, {
+    id: plugin.id,
+  });
+  return { name, version, hash, code, settings };
 }

@@ -73,16 +73,47 @@ export async function deleteStoredPlugin(key: string): Promise<void> {
   void reloadSnapshot();
 }
 
+/**
+ * Changes a stored plugin in one transaction, and says whether it did. Another tab may have turned
+ * the plugin off since the caller read it: a plugin that is gone stays gone, and `change` declines
+ * with undefined.
+ */
+export async function changeStoredPlugin(
+  key: string,
+  change: (current: StoredPlugin) => StoredPlugin | undefined,
+): Promise<boolean> {
+  const db = await open();
+  try {
+    const changed = await new Promise<boolean>((resolve, reject) => {
+      const transaction = db.transaction(STORE, "readwrite");
+      const store = transaction.objectStore(STORE);
+      const request = store.get(key) as IDBRequest<StoredPlugin | undefined>;
+      let next: StoredPlugin | undefined;
+      request.addEventListener("success", () => {
+        next = request.result && change(request.result);
+        if (next) store.put(next);
+      });
+      transaction.addEventListener("complete", () => resolve(next !== undefined));
+      transaction.addEventListener("abort", () => reject(transaction.error));
+    });
+    // Also when it declined: what this tab shows of the plugin is out of date then.
+    void reloadSnapshot();
+    return changed;
+  } finally {
+    db.close();
+  }
+}
+
 /** Records a plugin's current settings so its next activation starts with them. */
 export async function updateStoredSettings(
   key: string,
   settings: Readonly<Record<string, string | number | boolean>>,
 ): Promise<void> {
-  const entry = (await readStoredPlugins()).find((candidate) => candidate.key === key);
-  if (entry === undefined || JSON.stringify(entry.settings ?? {}) === JSON.stringify(settings)) {
-    return;
-  }
-  await writeStoredPlugin({ ...entry, settings });
+  await changeStoredPlugin(key, (entry) =>
+    JSON.stringify(entry.settings ?? {}) === JSON.stringify(settings)
+      ? undefined
+      : { ...entry, settings },
+  );
 }
 
 // A subscribable copy for the settings page, loaded when someone first subscribes.
