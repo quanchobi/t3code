@@ -9,3 +9,5 @@ packages/issue-tracker-linear/schema/** linguist-generated
 apps/server/schema/** linguist-generated
 **/*.graphql.ts linguist-generated
 packages/shared/src/htmlRender/assets.generated.ts linguist-generated
+# Upstream and the plugin branch add strings side by side, so a merge keeps both.
+apps/web/src/i18n/translations/*.json merge=union
