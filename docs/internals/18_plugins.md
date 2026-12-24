@@ -4,7 +4,7 @@ How the plugin system fits the architecture, and the traps in it. The user guide
 
 ## Trust follows the code's location
 
-A plugin lives on a server (`~/.t3/plugins/<id>`). Its server module runs in the server process with no sandbox, like a workflow, so installing, pulling and uninstalling need `terminal:operate`. Its web bundle runs in a client's window, where it can read every connected environment's credentials, so a client runs only a bundle hash its person enabled on that device ([storage.ts](../../apps/web/src/plugins/storage.ts)), never whatever a server currently serves. Auto-update is a per-device opt-in that relaxes exactly that. Only turning a plugin on creates its entry there; anything else changes the entry there is, so a page left open cannot bring back a plugin that another one turned off.
+A plugin lives on a server (`~/.t3/plugins/<id>`). Its server module runs on a thread of the server's process with no sandbox, like a workflow, so installing, pulling and uninstalling need `terminal:operate`. Its web bundle runs in a client's window, where it can read every connected environment's credentials, so a client runs only a bundle hash its person enabled on that device ([storage.ts](../../apps/web/src/plugins/storage.ts)), never whatever a server currently serves. Auto-update is a per-device opt-in that relaxes exactly that. Only turning a plugin on creates its entry there; anything else changes the entry there is, so a page left open cannot bring back a plugin that another one turned off.
 
 ## Plugins run before the first render
 
@@ -18,4 +18,11 @@ A stored bundle runs before anything can turn it off, so one that breaks the win
 
 ## Server side
 
-[PluginHost.ts](../../apps/server/src/plugins/PluginHost.ts) reloads every plugin when a size or mtime under the folder changes, checked on each plugin RPC rather than by a watcher. Node caches modules by URL, so the entry is imported with a fresh `?v=` and files it imports keep their first version until restart. Plugin settings live in `userdata/plugin-settings/<id>.json`, outside the plugin folder, so reinstalling a plugin keeps them. Hooks subscribe to the `MilestoneHub`, never to orchestration events, so a plugin cannot depend on the event log's internal shape.
+[PluginHost.ts](../../apps/server/src/plugins/PluginHost.ts) reloads a plugin when a size or mtime in its folder changes, checked on each plugin RPC rather than by a watcher. The others run on. Plugin settings live in `userdata/plugin-settings/<id>.json`, outside the plugin folder, so reinstalling a plugin keeps them. Hooks subscribe to the `MilestoneHub`, never to orchestration events, so a plugin cannot depend on the event log's internal shape.
+
+Each server module runs on a worker thread of its own ([PluginWorker.ts](../../apps/server/src/plugins/PluginWorker.ts)). In the server's own thread, an error it throws outside a call, such as a child process that does not start and that nobody listens to, would end the server and every running agent, and again at each start. A handler in the server could not tell such an error from its own: it often has no plugin code in its stack.
+
+- **Starts:** each plugin starts on its own, so one that hangs in its setup holds up neither T3 Code's start nor the other plugins. Only a call to it and the list of plugins wait for it. It is subscribed to milestones before it starts and hears of those that came meanwhile.
+- **Restarts:** a fiber per plugin starts code that stopped, or failed to start, again after a minute.
+- **One run at a time:** the next start waits until the last thread is gone. Unloading gives calls under way, the plugin's disposers and the end of the thread 5 seconds each; only a thread held in a blocking system call can outlast that, and it ends when the call returns.
+- **Messages** go over a port of the worker's own, since `parentPort` belongs to the plugin and its packages. Calls, results and milestones cross as JSON text. A call carries its deadline, so that one that waited behind blocking code does not run after its caller gave up; what is still queued when the code stops does not run either. Milestones go one at a time; the hub drops the oldest for a plugin that falls behind.

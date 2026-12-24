@@ -1,5 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import -- plugins load with Node's own import(), and the folder scan needs plain stat/readdir.
-// oxlint-disable effecttsgo/global-console, effecttsgo/global-console-in-effect -- plugin code has no Effect runtime; its log lines go to the server's output as they are.
+// oxlint-disable effecttsgo/node-builtin-import -- the folder scan and installs need plain stat, readdir and git.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
@@ -34,26 +33,20 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
-import type {
-  PluginServerContext,
-  PluginToolCaller,
-  PluginToolDefinition,
-} from "@t3tools/plugin-sdk/server";
+import type { PluginToolCaller } from "@t3tools/plugin-sdk/server";
 
 import * as ServerConfig from "../config.ts";
 import * as MilestoneHub from "../milestones/MilestoneHub.ts";
+import { errorText, type PluginWorker, startPluginWorker, stoppedText } from "./PluginWorker.ts";
 
 const decodeManifest = Schema.decodeUnknownExit(Schema.fromJsonString(PluginManifest));
 const pluginsOverride = Config.String("T3CODE_PLUGINS").pipe(Config.option);
 
-// Real time: importing and setting up a module is.
-const SETUP_DEADLINE_MS = 20_000;
-const CALL_DEADLINE_MS = 120_000;
 // The scan that notices edits walks every file, so keep a plugin folder small.
 const MAX_SCANNED_FILES = 5_000;
+/** Server code that stopped, or did not start, is started again after this long. */
+const RESTART_AFTER_MS = 60_000;
 
-type Handler = (input: unknown) => unknown;
-type MilestoneListener = (event: MilestoneEvent) => unknown;
 type SettingsValues = Record<string, PluginSettingValue>;
 
 export interface PluginToolSummary {
@@ -63,22 +56,44 @@ export interface PluginToolSummary {
   readonly inputSchema?: unknown;
 }
 
-const TOOL_NAME = /^[a-z][a-z0-9_]{0,47}$/;
+/** A plugin's tool, bound to the code the plugin had when the tool was looked up. */
+export interface PluginTool {
+  /** Names that code, so an approval can count for it alone. */
+  readonly run: string;
+  /** Fails when the plugin was reloaded since. `caller` is the thread whose agent calls. */
+  readonly call: (input: unknown, caller?: PluginToolCaller) => Effect.Effect<unknown, PluginError>;
+}
 
-interface PluginServerModule {
-  readonly setup: (ctx: PluginServerContext) => unknown;
+/** A plugin's server code over its restarts. */
+interface PluginServer {
+  /** Its last start, which may have stopped since; null when that failed. */
+  worker: PluginWorker | null;
+  /** Why its last start failed, or why it had to be started again. */
+  note: string | undefined;
+  /** Settles when its last start is over. */
+  starting: Promise<void>;
 }
 
 interface LoadedPlugin {
-  readonly summary: Omit<PluginSummary, "settings">;
+  /** Also the name of its folder. */
+  readonly id: string;
+  /** Its files as they were when it was loaded. */
+  readonly fingerprint: string;
+  readonly name: string;
+  readonly version: string;
+  readonly description?: string;
+  /** What is wrong with its interface code. */
+  readonly problems: ReadonlyArray<string>;
+  readonly settingsSchema: Readonly<Record<string, PluginSettingField>>;
   readonly web: { readonly hash: string; readonly code: string } | null;
-  readonly handlers: ReadonlyMap<string, Handler>;
-  readonly tools: ReadonlyMap<string, PluginToolDefinition>;
+  readonly server: PluginServer | null;
+  /** Settles when the first start of its server code is over; until then its state is not known. */
+  started: Promise<void>;
   /** Values the person set, without defaults. */
   stored: SettingsValues;
-  readonly settingsListeners: Array<(values: SettingsValues) => unknown>;
   readonly isGit: boolean;
-  readonly dispose: Effect.Effect<void>;
+  /** Nothing of the plugin runs once this is done. */
+  readonly unload: Effect.Effect<void>;
 }
 
 export class PluginHost extends Context.Service<
@@ -97,27 +112,9 @@ export class PluginHost extends Context.Service<
     readonly uninstall: (id: string) => Effect.Effect<void, PluginError>;
     /** `git pull --ff-only` in a plugin installed from git. */
     readonly pull: (id: string) => Effect.Effect<PluginsPluginResult, PluginError>;
-    readonly callTool: (input: {
-      readonly plugin: string;
-      readonly name: string;
-      readonly input: unknown;
-      /** The thread whose agent called the tool, when the call came from one. */
-      readonly caller?: PluginToolCaller;
-    }) => Effect.Effect<unknown, PluginError>;
+    readonly findTool: (plugin: string, name: string) => Effect.Effect<PluginTool, PluginError>;
   }
 >()("t3/plugins/PluginHost") {}
-
-const errorText = (cause: unknown): string =>
-  cause instanceof Error ? cause.message : typeof cause === "string" ? cause : String(cause);
-
-const within = <A>(work: Promise<A>, ms: number, what: string): Promise<A> => {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<never>((_, reject) => {
-    // oxlint-disable-next-line effecttsgo/global-timers -- plugin code runs on real time.
-    timer = setTimeout(() => reject(new Error(`${what} did not finish within ${ms / 1000}s.`)), ms);
-  });
-  return Promise.race([work, late]).finally(() => clearTimeout(timer));
-};
 
 const fitsField = (field: PluginSettingField, value: unknown): value is PluginSettingValue =>
   typeof value === field.type &&
@@ -214,11 +211,32 @@ const fetchPlugin = async (root: string, source: string): Promise<string> => {
 
 const NO_CALLER: PluginToolCaller = { threadId: null, environmentId: null };
 
-const callWithDeadline = (pluginId: string, what: string, run: () => unknown) =>
-  Effect.tryPromise({
-    try: () => within(Promise.resolve().then(run), CALL_DEADLINE_MS, `${pluginId}.${what}`),
-    catch: (cause) => new PluginError({ pluginId, message: errorText(cause) }),
-  });
+const failWith = (pluginId: string) => (cause: unknown) =>
+  new PluginError({ pluginId, message: errorText(cause) });
+
+const callWorker = (
+  pluginId: string,
+  worker: PluginWorker,
+  ...call: Parameters<PluginWorker["call"]>
+) => Effect.tryPromise({ try: () => worker.call(...call), catch: failWith(pluginId) });
+
+const notStarted = (note?: string): PluginServer => ({
+  worker: null,
+  note,
+  starting: Promise.resolve(),
+});
+
+/** The server code while it runs. */
+const runningWorker = (server: PluginServer | null): PluginWorker | undefined =>
+  server?.worker?.whyStopped() === undefined ? (server?.worker ?? undefined) : undefined;
+
+/** What there is to say about the server code: why it is down, or that it was. */
+const noteOf = (server: PluginServer | null): string | undefined => {
+  const stopped = server?.worker?.whyStopped();
+  return stopped === undefined
+    ? server?.note
+    : `${stoppedText(stopped)} T3 Code starts it again in a minute.`;
+};
 
 /** Resolves a manifest path, refusing one that leaves the plugin folder. */
 const inside = (dir: string, relative: string): string | undefined => {
@@ -226,7 +244,7 @@ const inside = (dir: string, relative: string): string | undefined => {
   return resolved.startsWith(dir + NodePath.sep) ? resolved : undefined;
 };
 
-/** Size and mtime of every file under the plugins folder, so an edit reloads on the next read. */
+/** Size and mtime of every file of a plugin, so an edit reloads it on the next read. */
 const fingerprint = async (root: string): Promise<string> => {
   const parts: Array<string> = [];
   const walk = async (dir: string, depth: number): Promise<void> => {
@@ -253,6 +271,21 @@ const fingerprint = async (root: string): Promise<string> => {
   return NodeCrypto.createHash("sha256").update(parts.join("\n")).digest("hex");
 };
 
+/** The plugin folders under `root` with their fingerprints. */
+const scanPlugins = async (root: string): Promise<ReadonlyMap<string, string>> => {
+  const entries = await NodeFSP.readdir(root, { withFileTypes: true }).catch(() => []);
+  const folders = entries
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
+    .map((entry) => entry.name);
+  return new Map(
+    await Promise.all(
+      folders.map(
+        async (folder) => [folder, await fingerprint(NodePath.join(root, folder))] as const,
+      ),
+    ),
+  );
+};
+
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const hub = yield* MilestoneHub.MilestoneHub;
@@ -264,32 +297,41 @@ const make = Effect.gen(function* () {
   const settingsRoot = NodePath.join(config.stateDir, "plugin-settings");
   const settingsPath = (id: string) => NodePath.join(settingsRoot, `${id}.json`);
   const reloading = Semaphore.makeUnsafe(1);
+  const hostScope = yield* Effect.scope;
 
   let loaded: ReadonlyArray<LoadedPlugin> = [];
-  let loadedFingerprint: string | undefined;
-  // Node keeps a module by its address, so each load imports the entry under a fresh one.
-  let generation = 0;
+  /** Plugins to load anew even if the scan sees no change in them. */
+  const outdated = new Set<string>();
 
-  const loadOne = Effect.fn("PluginHost.loadOne")(function* (folder: string) {
+  const unloadAll = (plugins: ReadonlyArray<LoadedPlugin>) =>
+    Effect.forEach(plugins, (plugin) => plugin.unload, { concurrency: "unbounded", discard: true });
+  /** T3 Code is stopping: a request that still waits its turn loads nothing. */
+  let closed = false;
+  yield* Effect.addFinalizer(() =>
+    reloading.withPermits(1)(
+      Effect.suspend(() => {
+        closed = true;
+        return unloadAll(loaded);
+      }),
+    ),
+  );
+
+  /** Reads a plugin and begins to start its server code; `started` says when that is over. */
+  const loadOne = Effect.fn("PluginHost.loadOne")(function* (folder: string, scanned: string) {
     const dir = NodePath.join(root, folder);
-    const fallback = { id: folder, name: folder, version: "?" };
     const failed = (error: string): LoadedPlugin => ({
-      summary: {
-        ...fallback,
-        webHash: null,
-        serverStatus: "error",
-        error,
-        methods: [],
-        tools: [],
-        settingsSchema: {},
-      },
+      id: folder,
+      fingerprint: scanned,
+      name: folder,
+      version: "?",
+      problems: [],
+      settingsSchema: {},
       web: null,
-      handlers: new Map(),
-      tools: new Map(),
+      server: notStarted(error),
+      started: Promise.resolve(),
       stored: {},
-      settingsListeners: [],
       isGit: false,
-      dispose: Effect.void,
+      unload: Effect.void,
     });
 
     const raw = yield* Effect.promise(() =>
@@ -308,12 +350,6 @@ const make = Effect.gen(function* () {
       return failed(`The manifest id "${manifest.id}" must match its folder name "${folder}".`);
     }
 
-    const base = {
-      id: manifest.id,
-      name: manifest.name,
-      version: manifest.version,
-      ...(manifest.description === undefined ? {} : { description: manifest.description }),
-    };
     const problems: Array<string> = [];
 
     let web: LoadedPlugin["web"] = null;
@@ -332,228 +368,227 @@ const make = Effect.gen(function* () {
       }
     }
 
-    const settingsSchema = manifest.settings ?? {};
-    const stored = yield* Effect.promise(() => readSettingsFile(settingsPath(manifest.id)));
-    const settingsListeners: Array<(values: SettingsValues) => unknown> = [];
-    // The plugin's record, filled in below; `ctx.settings.get` reads its current values.
-    const holder: { plugin?: LoadedPlugin } = {};
-    const tools = new Map<string, PluginToolDefinition>();
-    const handlers = new Map<string, Handler>();
-    const listeners: Array<{ type: string; listener: MilestoneListener }> = [];
-    const disposers: Array<() => unknown> = [];
     const scope = yield* Scope.make();
-    let serverStatus: PluginSummary["serverStatus"] = "none";
-
-    if (manifest.server !== undefined) {
-      const serverPath = inside(dir, manifest.server);
-      if (serverPath === undefined) {
-        serverStatus = "error";
-        problems.push("The server path leaves the plugin folder.");
-      } else {
-        const dataDir = NodePath.join(dataRoot, manifest.id);
-        const prefix = `[plugin:${manifest.id}]`;
-        let open = true;
-        const whileSettingUp = (what: string) => {
-          if (!open) throw new Error(`${what} must be called during setup.`);
-        };
-        const ctx: PluginServerContext = {
-          id: manifest.id,
-          dir,
-          dataDir,
-          log: {
-            info: (...args) => console.info(prefix, ...args),
-            warn: (...args) => console.warn(prefix, ...args),
-            error: (...args) => console.error(prefix, ...args),
-          },
-          rpc: {
-            handle: (method, handler) => {
-              whileSettingUp("ctx.rpc.handle");
-              handlers.set(method, handler);
-            },
-          },
-          on: (type, listener) => {
-            whileSettingUp("ctx.on");
-            listeners.push({ type, listener });
-          },
-          onDispose: (dispose) => {
-            disposers.push(dispose);
-          },
-          settings: {
-            get: () => resolveSettings(settingsSchema, holder.plugin?.stored ?? stored),
-            onChange: (listener) => {
-              settingsListeners.push(listener);
-            },
-          },
-          tools: {
-            add: (tool) => {
-              whileSettingUp("ctx.tools.add");
-              if (!TOOL_NAME.test(tool.name)) {
-                throw new Error(`Tool name "${tool.name}" must match ${TOOL_NAME}.`);
-              }
-              if (typeof tool.handler !== "function") {
-                throw new Error(`Tool "${tool.name}" needs a handler function.`);
-              }
-              tools.set(tool.name, tool);
-            },
-          },
-        };
-        const url = `${NodeURL.pathToFileURL(serverPath).href}?v=${++generation}`;
-        const setup = yield* Effect.promise(() =>
-          within(
-            (async () => {
-              await NodeFSP.mkdir(dataDir, { recursive: true });
-              const imported = (await import(url)) as { readonly default?: unknown };
-              const exported = imported.default;
-              const module: PluginServerModule | undefined =
-                typeof exported === "function"
-                  ? { setup: exported as PluginServerModule["setup"] }
-                  : typeof (exported as PluginServerModule | undefined)?.setup === "function"
-                    ? (exported as PluginServerModule)
-                    : undefined;
-              if (module === undefined) {
-                throw new Error(
-                  "The server module must default-export a setup function or { setup(ctx) }.",
-                );
-              }
-              await module.setup(ctx);
-            })(),
-            SETUP_DEADLINE_MS,
-            "The server module's setup",
-          ).then(
-            () => undefined,
-            (cause: unknown) => errorText(cause),
-          ),
-        );
-        open = false;
-        if (setup === undefined) {
-          serverStatus = "running";
-        } else {
-          serverStatus = "error";
-          handlers.clear();
-          tools.clear();
-          listeners.length = 0;
-          settingsListeners.length = 0;
-          problems.push(setup);
-        }
-      }
-    }
-
-    if (listeners.length > 0) {
-      yield* hub.subscribe().pipe(
-        Effect.flatMap((events) =>
-          Stream.runForEach(events, (event) =>
-            Effect.promise(async () => {
-              for (const { type, listener } of listeners) {
-                if (type !== "*" && type !== event.type) continue;
-                try {
-                  await listener(event);
-                } catch (cause) {
-                  console.error(`[plugin:${manifest.id}] ${event.type} listener failed:`, cause);
-                }
-              }
-            }),
-          ),
-        ),
-        Effect.scoped,
-        Effect.forkIn(scope),
-      );
-    }
-
+    const signal = yield* Effect.abortSignal.pipe(Scope.provide(scope));
+    const entry = manifest.server === undefined ? undefined : inside(dir, manifest.server);
+    const server =
+      manifest.server === undefined
+        ? null
+        : notStarted(entry === undefined ? "The server path leaves the plugin folder." : undefined);
     const plugin: LoadedPlugin = {
-      summary: {
-        ...base,
-        webHash: web?.hash ?? null,
-        serverStatus,
-        ...(problems.length === 0 ? {} : { error: problems.join(" ") }),
-        methods: [...handlers.keys()],
-        tools: [...tools.values()].map(({ name, description }) => ({ name, description })),
-        settingsSchema,
-      },
+      id: manifest.id,
+      fingerprint: scanned,
+      name: manifest.name,
+      version: manifest.version,
+      ...(manifest.description === undefined ? {} : { description: manifest.description }),
+      problems,
+      settingsSchema: manifest.settings ?? {},
       web,
-      handlers,
-      tools,
-      stored,
+      server,
+      started: Promise.resolve(),
+      stored: yield* Effect.promise(() => readSettingsFile(settingsPath(manifest.id))),
       isGit: yield* Effect.promise(() =>
         NodeFSP.stat(NodePath.join(dir, ".git")).then(
           () => true,
           () => false,
         ),
       ),
-      settingsListeners,
-      dispose: Effect.gen(function* () {
-        yield* Scope.close(scope, Exit.void);
-        for (const dispose of disposers.toReversed()) {
-          yield* Effect.promise(async () => {
-            try {
-              await dispose();
-            } catch (cause) {
-              console.error(`[plugin:${manifest.id}] dispose failed:`, cause);
-            }
-          });
-        }
-      }),
+      unload: Scope.close(scope, Exit.void).pipe(
+        Effect.andThen(
+          Effect.promise(async () => {
+            // Soon over, as the scope aborted its signal.
+            await server?.starting;
+            await server?.worker?.unload();
+          }),
+        ),
+      ),
     };
-    holder.plugin = plugin;
+    if (server === null || entry === undefined) return plugin;
+
+    const dataDir = NodePath.join(dataRoot, manifest.id);
+    const settings = () => resolveSettings(plugin.settingsSchema, plugin.stored);
+    /** `stopped` says why the code stopped that this starts again. */
+    const start = (stopped?: string) => {
+      const { stored } = plugin;
+      const options = {
+        id: manifest.id,
+        dir,
+        dataDir,
+        entry: NodeURL.pathToFileURL(entry).href,
+        settings: settings(),
+        signal,
+      };
+      server.starting = NodeFSP.mkdir(dataDir, { recursive: true })
+        .then(() => startPluginWorker(options))
+        .then(
+          async (worker) => {
+            server.worker = worker;
+            server.note = stopped && `${stoppedText(stopped)} T3 Code started it again.`;
+            // Changed while it started: calls wait until it knows.
+            if (plugin.stored !== stored) {
+              await worker.sendSettings(settings()).catch(() => undefined);
+            }
+          },
+          (cause: unknown) => {
+            server.worker = null;
+            server.note = `Its server code did not start (${errorText(cause)}). T3 Code tries again in a minute.`;
+          },
+        );
+    };
+
+    /** Passes a milestone on. The next one waits until the plugin is done with it. */
+    const passOn = async (event: MilestoneEvent) => {
+      await server.starting;
+      const worker = runningWorker(server);
+      if (worker?.events.has("*") || worker?.events.has(event.type)) {
+        // Code that stops or is unloaded meanwhile takes no more of them.
+        await worker.sendEvent(event).catch(() => undefined);
+      }
+    };
+    // Before the start, so that the plugin misses nothing that happens meanwhile.
+    const milestones = yield* hub.subscribe().pipe(Scope.provide(scope));
+    start();
+    plugin.started = server.starting;
+    yield* Stream.runForEach(milestones, (event) => Effect.promise(() => passOn(event))).pipe(
+      Effect.forkIn(scope),
+    );
+    yield* Effect.gen(function* () {
+      let stopped: string | undefined;
+      for (;;) {
+        yield* Effect.promise(() => server.starting);
+        const { worker } = server;
+        if (worker !== null) {
+          yield* Effect.promise(() => worker.stopped);
+          stopped = worker.whyStopped();
+          // Until its thread is gone.
+          yield* Effect.promise(() => worker.unload());
+        }
+        yield* Effect.sleep(RESTART_AFTER_MS);
+        start(stopped);
+      }
+    }).pipe(Effect.forkIn(scope));
     return plugin;
   });
 
-  const summaryOf = (plugin: LoadedPlugin): PluginSummary => ({
-    ...plugin.summary,
-    settings: resolveSettings(plugin.summary.settingsSchema, plugin.stored),
-    ...(plugin.isGit ? { git: true } : {}),
+  const summaryOf = (plugin: LoadedPlugin): PluginSummary => {
+    const { id, name, version, description, settingsSchema, server } = plugin;
+    const worker = runningWorker(server);
+    const note = noteOf(server);
+    const error = [...plugin.problems, ...(note === undefined ? [] : [note])].join(" ");
+    return {
+      id,
+      name,
+      version,
+      ...(description === undefined ? {} : { description }),
+      webHash: plugin.web?.hash ?? null,
+      serverStatus: server === null ? "none" : worker === undefined ? "error" : "running",
+      ...(error === "" ? {} : { error }),
+      methods: worker?.methods ?? [],
+      tools:
+        worker?.tools.map((tool) => ({ name: tool.name, description: tool.description })) ?? [],
+      settingsSchema,
+      settings: resolveSettings(settingsSchema, plugin.stored),
+      ...(plugin.isGit ? { git: true } : {}),
+    };
+  };
+
+  /** Looks at `loaded` once a reload under way is over: it ends starts before it replaces them. */
+  const afterReload = <A>(look: () => A) => reloading.withPermits(1)(Effect.sync(look));
+  const logLoaded = Effect.fnUntraced(function* (plugin: LoadedPlugin) {
+    yield* Effect.promise(() => plugin.started);
+    // Else it was edited or removed meanwhile.
+    if (!(yield* afterReload(() => loaded.includes(plugin)))) return;
+    const { id, serverStatus, error } = summaryOf(plugin);
+    if (error) yield* Effect.logWarning(`Plugin ${id}: ${error}`);
+    else yield* Effect.logInfo(`Plugin ${id} loaded (server: ${serverStatus}).`);
   });
 
-  /** Reloads every plugin when anything under the folder changed since the last load. */
+  /** Loads the plugins whose files changed since they were loaded, and unloads removed ones. */
   const refresh = reloading.withPermits(1)(
-    Effect.gen(function* () {
-      const current = yield* Effect.promise(() => fingerprint(root));
-      if (current === loadedFingerprint) return;
-      for (const plugin of loaded) yield* plugin.dispose;
-      const folders = yield* Effect.promise(() =>
-        NodeFSP.readdir(root, { withFileTypes: true }).then(
-          (entries) =>
-            entries
-              .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
-              .map((entry) => entry.name)
-              .toSorted(),
-          () => [] as Array<string>,
-        ),
-      );
-      loaded = yield* Effect.forEach(folders, loadOne);
-      loadedFingerprint = current;
-      for (const plugin of loaded) {
-        const { id, serverStatus, error } = plugin.summary;
-        if (error) yield* Effect.logWarning(`Plugin ${id}: ${error}`);
-        else yield* Effect.logInfo(`Plugin ${id} loaded (server: ${serverStatus}).`);
-      }
-    }),
+    // A reload runs in the request that noticed the change. A client that leaves midway must not
+    // cut it off: the plugins it had started would run on with nothing left to unload them.
+    Effect.uninterruptible(
+      Effect.gen(function* () {
+        if (closed) return;
+        const scanned = yield* Effect.promise(() => scanPlugins(root));
+        const kept = loaded.filter(
+          (plugin) => scanned.get(plugin.id) === plugin.fingerprint && !outdated.has(plugin.id),
+        );
+        outdated.clear();
+        const changed = [...scanned].filter(([folder]) => !kept.some(({ id }) => id === folder));
+        if (changed.length === 0 && kept.length === loaded.length) return;
+        yield* unloadAll(loaded.filter((plugin) => !kept.includes(plugin)));
+        const fresh = yield* Effect.forEach(changed, ([folder, found]) => loadOne(folder, found), {
+          concurrency: "unbounded",
+        });
+        loaded = [...kept, ...fresh].toSorted((a, b) => a.id.localeCompare(b.id));
+        yield* Effect.forEach(fresh, (plugin) => logLoaded(plugin).pipe(Effect.forkIn(hostScope)));
+      }),
+    ),
   );
 
-  const find = (id: string) =>
-    refresh.pipe(
-      Effect.flatMap(() => {
-        const plugin = loaded.find((candidate) => candidate.summary.id === id);
-        return plugin === undefined
-          ? Effect.fail(new PluginError({ pluginId: id, message: `No plugin named "${id}".` }))
-          : Effect.succeed(plugin);
-      }),
+  /** The plugin as it was last loaded. */
+  const lookUp = (id: string) =>
+    Effect.suspend(() => {
+      const plugin = loaded.find((candidate) => candidate.id === id);
+      return plugin === undefined
+        ? Effect.fail(new PluginError({ pluginId: id, message: `No plugin named "${id}".` }))
+        : Effect.succeed(plugin);
+    });
+  const find = (id: string) => refresh.pipe(Effect.andThen(lookUp(id)));
+
+  /** Every plugin, once there is something to say about its server code. */
+  const all = Effect.gen(function* () {
+    yield* refresh;
+    for (;;) {
+      const plugins = loaded;
+      yield* Effect.forEach(plugins, ({ started }) => Effect.promise(() => started), {
+        concurrency: "unbounded",
+      });
+      // Else some were edited or removed meanwhile.
+      if (yield* afterReload(() => plugins === loaded)) return plugins;
+    }
+  });
+  /** The plugin once `wait` is over, and if it was edited meanwhile, the one that replaced it. */
+  const waitFor = Effect.fnUntraced(function* (
+    id: string,
+    wait: (plugin: LoadedPlugin) => Promise<void> | undefined,
+  ) {
+    for (;;) {
+      const plugin = yield* lookUp(id);
+      yield* Effect.promise(async () => wait(plugin));
+      if (yield* afterReload(() => loaded.includes(plugin))) return plugin;
+    }
+  });
+  const resultFor = (id: string) =>
+    waitFor(id, ({ started }) => started).pipe(
+      Effect.map((plugin): PluginsPluginResult => ({ plugin: summaryOf(plugin) })),
     );
 
-  const failWith = (pluginId: string) => (cause: unknown) =>
-    new PluginError({ pluginId, message: errorText(cause) });
-  /** Reloads everything now, without waiting for the folder scan to notice. */
-  const forceRefresh = Effect.sync(() => {
-    loadedFingerprint = undefined;
-  }).pipe(Effect.andThen(refresh));
+  /** Changes a plugin's folder, then loads what is there, also if the client leaves midway. */
+  const changeFolder = (id: string, change: () => Promise<unknown>) =>
+    Effect.tryPromise({ try: change, catch: failWith(id) }).pipe(
+      Effect.andThen(Effect.sync(() => outdated.add(id))),
+      Effect.andThen(refresh),
+      Effect.uninterruptible,
+    );
 
-  yield* Effect.addFinalizer(() =>
-    Effect.forEach(loaded, (plugin) => plugin.dispose, { discard: true }),
-  );
-  // Load at startup so server hooks run without waiting for a client to look.
+  /** The code to call, once a start under way is over. Fails with why it is down. */
+  const workerOf = Effect.fnUntraced(function* (id: string, missing: string) {
+    yield* refresh;
+    const { server } = yield* waitFor(id, (plugin) => plugin.server?.starting);
+    const worker = runningWorker(server);
+    if (worker === undefined) {
+      return yield* new PluginError({ pluginId: id, message: noteOf(server) ?? missing });
+    }
+    return worker;
+  });
+
+  // At startup, so that server hooks run without waiting for a client to look.
   yield* refresh;
 
   return {
-    list: refresh.pipe(Effect.map(() => ({ plugins: loaded.map(summaryOf) }))),
+    list: all.pipe(Effect.map((plugins) => ({ plugins: plugins.map(summaryOf) }))),
     getWebBundle: (id) =>
       find(id).pipe(
         Effect.flatMap((plugin) =>
@@ -562,27 +597,21 @@ const make = Effect.gen(function* () {
             : Effect.succeed({ id, ...plugin.web }),
         ),
       ),
-    call: (input) =>
-      find(input.id).pipe(
+    call: (input) => {
+      const missing = `It has no server method "${input.method}".`;
+      return workerOf(input.id, missing).pipe(
+        Effect.flatMap((worker) =>
+          worker.methods.includes(input.method)
+            ? callWorker(input.id, worker, "method", input.method, input.input)
+            : Effect.fail(new PluginError({ pluginId: input.id, message: missing })),
+        ),
+        Effect.map((output) => (output === undefined ? {} : { output })),
+      );
+    },
+    updateSettings: (input) => {
+      const change = lookUp(input.id).pipe(
         Effect.flatMap((plugin) => {
-          const handler = plugin.handlers.get(input.method);
-          if (handler === undefined) {
-            return Effect.fail(
-              new PluginError({
-                pluginId: input.id,
-                message: `It has no server method "${input.method}".`,
-              }),
-            );
-          }
-          return callWithDeadline(input.id, input.method, () => handler(input.input)).pipe(
-            Effect.map((output) => (output === undefined ? {} : { output })),
-          );
-        }),
-      ),
-    updateSettings: (input) =>
-      find(input.id).pipe(
-        Effect.flatMap((plugin) => {
-          const schema = plugin.summary.settingsSchema;
+          const schema = plugin.settingsSchema;
           const next: SettingsValues = { ...plugin.stored };
           for (const [key, value] of Object.entries(input.values)) {
             const field = schema[key];
@@ -608,86 +637,78 @@ const make = Effect.gen(function* () {
             try: () => writeSettingsFile(settingsPath(input.id), next),
             catch: (cause) => new PluginError({ pluginId: input.id, message: errorText(cause) }),
           }).pipe(
-            Effect.tap(() =>
-              Effect.promise(async () => {
-                plugin.stored = next;
-                const values = resolveSettings(schema, next);
-                for (const listener of plugin.settingsListeners) {
-                  try {
-                    await listener(values);
-                  } catch (cause) {
-                    console.error(`[plugin:${input.id}] settings listener failed:`, cause);
-                  }
-                }
-              }),
-            ),
-            Effect.map(() => ({ plugin: summaryOf(plugin) })),
+            Effect.map(() => {
+              plugin.stored = next;
+              const applied = runningWorker(plugin.server)
+                ?.sendSettings(resolveSettings(schema, next))
+                .catch(() => undefined);
+              return { applied };
+            }),
           );
         }),
-      ),
+      );
+      return refresh.pipe(
+        // One change at a time, and none while plugins load: they read the file this writes. A
+        // client that leaves midway does not cut it off between the file and the plugin.
+        Effect.andThen(reloading.withPermits(1)(Effect.uninterruptible(change))),
+        // So that what the caller does next finds the plugin with its new settings.
+        Effect.flatMap(({ applied }) => Effect.promise(async () => applied)),
+        Effect.andThen(resultFor(input.id)),
+      );
+    },
     install: (source) =>
       Effect.tryPromise({
         try: () => fetchPlugin(root, source),
         catch: failWith(source),
       }).pipe(
-        Effect.tap(() => forceRefresh),
-        Effect.flatMap(find),
-        Effect.map((plugin) => ({ plugin: summaryOf(plugin) })),
+        Effect.tap(refresh),
+        // Else a plugin whose client left while it was fetched would lie there without running.
+        Effect.uninterruptible,
+        Effect.flatMap(resultFor),
       ),
     uninstall: (id) =>
       find(id).pipe(
-        Effect.flatMap(() =>
-          Effect.tryPromise({
-            try: () => NodeFSP.rm(NodePath.join(root, id), { recursive: true, force: true }),
-            catch: failWith(id),
-          }),
+        Effect.andThen(
+          changeFolder(id, () =>
+            NodeFSP.rm(NodePath.join(root, id), { recursive: true, force: true }),
+          ),
         ),
-        Effect.andThen(forceRefresh),
       ),
     pull: (id) =>
       find(id).pipe(
         Effect.flatMap((plugin) =>
           plugin.isGit
-            ? Effect.tryPromise({
-                try: () => git(["pull", "--ff-only"], NodePath.join(root, id)),
-                catch: failWith(id),
-              })
+            ? changeFolder(id, () => git(["pull", "--ff-only"], NodePath.join(root, id)))
             : Effect.fail(
                 new PluginError({ pluginId: id, message: "It was not installed from git." }),
               ),
         ),
-        Effect.andThen(forceRefresh),
-        Effect.andThen(find(id)),
-        Effect.map((plugin) => ({ plugin: summaryOf(plugin) })),
+        Effect.andThen(resultFor(id)),
       ),
-    listTools: refresh.pipe(
-      Effect.map(() =>
-        loaded.flatMap((plugin) =>
-          [...plugin.tools.values()].map((tool) => ({
-            plugin: plugin.summary.id,
-            name: tool.name,
-            description: tool.description,
-            ...(tool.inputSchema === undefined ? {} : { inputSchema: tool.inputSchema }),
+    listTools: all.pipe(
+      Effect.map((plugins) =>
+        plugins.flatMap((plugin) =>
+          (runningWorker(plugin.server)?.tools ?? []).map((tool) => ({
+            plugin: plugin.id,
+            ...tool,
           })),
         ),
       ),
     ),
-    callTool: (input) =>
-      find(input.plugin).pipe(
-        Effect.flatMap((plugin) => {
-          const tool = plugin.tools.get(input.name);
-          return tool === undefined
-            ? Effect.fail(
-                new PluginError({
-                  pluginId: input.plugin,
-                  message: `It has no tool "${input.name}". List them with t3_plugin_tools_list.`,
-                }),
-              )
-            : callWithDeadline(input.plugin, input.name, () =>
-                tool.handler(input.input, input.caller ?? NO_CALLER),
-              );
-        }),
-      ),
+    findTool: (id, name) => {
+      const missing = `It has no tool "${name}". List them with t3_plugin_tools_list.`;
+      return workerOf(id, missing).pipe(
+        Effect.flatMap((worker) =>
+          worker.tools.some((tool) => tool.name === name)
+            ? Effect.succeed<PluginTool>({
+                run: worker.run,
+                call: (input, caller = NO_CALLER) =>
+                  callWorker(id, worker, "tool", name, input, caller),
+              })
+            : Effect.fail(new PluginError({ pluginId: id, message: missing })),
+        ),
+      );
+    },
   } satisfies PluginHost["Service"];
 });
 

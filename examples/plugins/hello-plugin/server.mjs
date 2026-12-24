@@ -1,4 +1,4 @@
-// Runs inside the T3 Code server process, with the same access as the server.
+// Runs on a thread of its own in the T3 Code server, with the same access as the server.
 export default {
   setup(ctx) {
     let settledRuns = 0;

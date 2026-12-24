@@ -4,7 +4,7 @@ import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 /**
  * Plugins live in `~/.t3/plugins/<id>/` on the environment that owns them. A plugin may ship a
- * server module (loaded in the server process, fully trusted like workflows) and a single-file
+ * server module (run on a thread of its own, fully trusted like workflows) and a single-file
  * web bundle that a client runs in its own window only after the person trusts that exact hash.
  */
 const PLUGIN_API_VERSION = 1 as const;

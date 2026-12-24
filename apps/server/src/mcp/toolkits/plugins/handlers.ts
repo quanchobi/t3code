@@ -22,19 +22,18 @@ export const layer = McpToolAccess.toLayer(PluginsToolkit, {
       const host = yield* PluginHost.PluginHost;
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const threadId = scope.thread?.threadId ?? null;
-      const output = yield* host
-        .callTool({
-          plugin,
-          name: tool,
-          input,
-          caller: { threadId, environmentId: threadId === null ? null : scope.environmentId },
-        })
-        .pipe(
-          Effect.mapError(
-            (error) =>
-              new OrchestratorMcpFailure({ code: "invalid_request", message: error.message }),
-          ),
-        );
+      const output = yield* host.findTool(plugin, tool).pipe(
+        Effect.flatMap((found) =>
+          found.call(input, {
+            threadId,
+            environmentId: threadId === null ? null : scope.environmentId,
+          }),
+        ),
+        Effect.mapError(
+          (error) =>
+            new OrchestratorMcpFailure({ code: "invalid_request", message: error.message }),
+        ),
+      );
       return output === undefined ? {} : { output };
     }),
   ),

@@ -50,7 +50,7 @@ export interface PluginServerContext {
   readonly rpc: { readonly handle: (method: string, handler: (input: unknown) => unknown) => void };
   /** Milestones by type, or `*` for all of them. */
   readonly on: (type: string, listener: (event: PluginMilestoneEvent) => unknown) => void;
-  /** Runs when the plugin is unloaded: on edit, removal or server shutdown. */
+  /** Runs when the code ends: on edit, removal, server shutdown, a failed setup or an uncaught error. */
   readonly onDispose: (dispose: () => unknown) => void;
   /** The values of the manifest's `settings` form, defaults filled in. */
   readonly settings: {
