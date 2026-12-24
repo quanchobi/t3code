@@ -6,6 +6,10 @@ How the plugin system fits the architecture, and the traps in it. The user guide
 
 A plugin lives on a server (`~/.t3/plugins/<id>`). Its server module runs on a thread of the server's process with no sandbox, like a workflow, so installing, pulling and uninstalling need `terminal:operate`. Its web bundle runs in a client's window, where it can read every connected environment's credentials, so a client runs only a bundle hash its person enabled on that device ([storage.ts](../../apps/web/src/plugins/storage.ts)), never whatever a server currently serves. Auto-update is a per-device opt-in that relaxes exactly that. Only turning a plugin on creates its entry there; anything else changes the entry there is, so a page left open cannot bring back a plugin that another one turned off.
 
+Agents reach plugin tools through `t3_plugin_tool_call`, and provider sessions pre-approve every tool T3 Code serves. So [its handler](../../apps/server/src/mcp/toolkits/plugins/handlers.ts) asks the person itself for each call below Full access. A client that cannot ask is refused.
+
+T3 Code finds the person's answer by the question's text, so each question has a number of its own: otherwise an approval would also count for another call that reads the same. It holds the call's whole input, with the characters a screen would not draw written as their codes. The handler looks the tool up before it asks, and then calls exactly that start of the plugin's code. If the plugin was edited in between, the call fails or asks again; it never runs code nobody approved.
+
 ## Plugins run before the first render
 
 [boot.ts](../../apps/web/src/plugins/boot.ts) activates stored bundles from IndexedDB inside `main.tsx`'s startup, loading [runtime.ts](../../apps/web/src/plugins/runtime.ts) only when one is enabled, before any server connects, and the app waits for that at most 1.5 seconds. Anything a plugin needs during `activate` must come from the stored entry (hence the settings snapshot), not from an RPC. Bundles run as inline classic scripts because the desktop CSP allows `'unsafe-inline'` but not `eval` or `blob:` scripts.

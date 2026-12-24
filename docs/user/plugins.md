@@ -14,6 +14,10 @@ Each device enables a plugin's interface code on its own. A device runs the exac
 
 When this device is connected to several environments, pick one at the top of **Settings → Plugins** to manage its plugins. Mobile apps don't run plugins yet.
 
+In a thread below **Full access**, T3 Code asks you before an agent runs a plugin's tool. The question shows everything the tool is given, so a call with more than 8,000 characters is refused there. Agents that can't show the question can only use plugin tools with Full access.
+
+Codex first asks a question of its own, which doesn't name the plugin. Choose **Always allow in this project** there. T3 Code still asks you about each call.
+
 Installing, pulling and uninstalling need the **terminal** permission on that server, since a plugin's code runs there.
 
 ## If a plugin breaks the window
