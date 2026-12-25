@@ -25,6 +25,15 @@ import {
 import { useEnvironments } from "../../state/environments";
 import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { useEnvironmentQuery } from "../../state/query";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+} from "../ui/alert-dialog";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -212,24 +221,21 @@ export function PluginsSettingsPanel() {
                     </span>
                   }
                   control={
-                    <div className="flex items-center gap-2">
-                      <PluginFolderActions
-                        plugin={plugin}
-                        disabled={busy !== null}
-                        onPull={() =>
-                          void run(key, async () => {
-                            await requestPluginRpc(pluginsPull, environmentId, { id: plugin.id });
-                          })
-                        }
-                        onUninstall={() =>
-                          void run(key, async () => {
-                            await requestPluginRpc(pluginsUninstall, environmentId, {
-                              id: plugin.id,
-                            });
-                            if (entry) await deleteStoredPlugin(key);
-                          })
-                        }
-                      />
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                      {plugin.git ? (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={busy !== null}
+                          onClick={() =>
+                            void run(key, async () => {
+                              await requestPluginRpc(pluginsPull, environmentId, { id: plugin.id });
+                            })
+                          }
+                        >
+                          <T>Pull</T>
+                        </Button>
+                      ) : null}
                       {plugin.webHash === null ? null : (
                         <>
                           {outdated ? (
@@ -249,8 +255,8 @@ export function PluginsSettingsPanel() {
                           ) : null}
                           {enabled && entry ? (
                             <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                              <T>Auto-update</T>
                               <Switch
-                                size="sm"
                                 checked={entry.autoUpdate}
                                 disabled={busy !== null}
                                 onCheckedChange={(autoUpdate) =>
@@ -262,21 +268,23 @@ export function PluginsSettingsPanel() {
                                   })
                                 }
                               />
-                              <T>Auto-update</T>
                             </label>
                           ) : null}
-                          <Switch
-                            aria-label={gt`Enable ${{ name: plugin.name }} in this window`}
-                            checked={enabled}
-                            disabled={busy !== null}
-                            onCheckedChange={(next) =>
-                              void run(key, () =>
-                                next
-                                  ? enablePlugin(environmentId, plugin)
-                                  : deleteStoredPlugin(key),
-                              )
-                            }
-                          />
+                          <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                            <T>Enabled</T>
+                            <Switch
+                              aria-label={gt`Enable ${{ name: plugin.name }} in this window`}
+                              checked={enabled}
+                              disabled={busy !== null}
+                              onCheckedChange={(next) =>
+                                void run(key, () =>
+                                  next
+                                    ? enablePlugin(environmentId, plugin)
+                                    : deleteStoredPlugin(key),
+                                )
+                              }
+                            />
+                          </label>
                         </>
                       )}
                     </div>
@@ -286,6 +294,16 @@ export function PluginsSettingsPanel() {
                   environmentId={environmentId}
                   plugin={plugin}
                   onSaved={query.refresh}
+                />
+                <UninstallPluginRow
+                  name={plugin.name}
+                  disabled={busy !== null}
+                  onConfirm={() =>
+                    void run(key, async () => {
+                      await requestPluginRpc(pluginsUninstall, environmentId, { id: plugin.id });
+                      if (entry) await deleteStoredPlugin(key);
+                    })
+                  }
                 />
               </Fragment>
             );
@@ -305,7 +323,7 @@ export function PluginsSettingsPanel() {
             title={gt`Source`}
             control={
               <form
-                className="flex items-center gap-2"
+                className="flex w-full min-w-0 items-center gap-2"
                 onSubmit={(event) => {
                   event.preventDefault();
                   const source = installSource.trim();
@@ -318,7 +336,7 @@ export function PluginsSettingsPanel() {
               >
                 <Input
                   aria-label={gt`Git URL or folder path`}
-                  className="w-80"
+                  className="w-80 min-w-0"
                   size="sm"
                   placeholder="https://github.com/you/my-plugin.git"
                   value={installSource}
@@ -365,40 +383,66 @@ export function PluginsSettingsPanel() {
   );
 }
 
-function PluginFolderActions({
-  plugin,
+function UninstallPluginRow({
+  name,
   disabled,
-  onPull,
-  onUninstall,
+  onConfirm,
 }: {
-  readonly plugin: PluginSummary;
+  readonly name: string;
   readonly disabled: boolean;
-  readonly onPull: () => void;
-  readonly onUninstall: () => void;
+  readonly onConfirm: () => void;
 }) {
   const gt = useGT();
-  const [confirming, setConfirming] = useState(false);
+  const [open, setOpen] = useState(false);
   return (
-    <>
-      {plugin.git ? (
-        <Button size="xs" variant="ghost" disabled={disabled} onClick={onPull}>
-          <T>Pull</T>
-        </Button>
-      ) : null}
-      <Button
-        size="xs"
-        variant={confirming ? "destructive-outline" : "ghost-destructive"}
-        disabled={disabled}
-        aria-label={gt`Uninstall ${{ name: plugin.name }}`}
-        onClick={() => {
-          if (!confirming) return setConfirming(true);
-          setConfirming(false);
-          onUninstall();
-        }}
-        onBlur={() => setConfirming(false)}
-      >
-        {confirming ? <T>Confirm uninstall</T> : <T>Uninstall</T>}
-      </Button>
-    </>
+    <SettingsRow
+      className="pl-6 sm:pl-8"
+      title={gt`Uninstall ${{ name }}`}
+      description={gt`Deletes its folder on the server. Its settings and data are kept.`}
+      control={
+        <>
+          <Button
+            size="xs"
+            variant="destructive-outline"
+            disabled={disabled}
+            aria-label={gt`Uninstall ${{ name }}`}
+            onClick={() => setOpen(true)}
+          >
+            <T>Uninstall</T>
+          </Button>
+          <AlertDialog open={open} onOpenChange={setOpen}>
+            <AlertDialogPopup>
+              <AlertDialogHeader>
+                <AlertDialogTitle>
+                  <T>
+                    Uninstall <Var>{name}</Var>?
+                  </T>
+                </AlertDialogTitle>
+                <AlertDialogDescription>
+                  <T>
+                    Its folder on the server is deleted. Its settings and data are kept for when you
+                    install it again.
+                  </T>
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogClose render={<Button variant="outline" />}>
+                  <T>Cancel</T>
+                </AlertDialogClose>
+                <Button
+                  variant="destructive"
+                  onClick={() => {
+                    setOpen(false);
+                    onConfirm();
+                  }}
+                >
+                  <T>Uninstall</T>
+                </Button>
+              </AlertDialogFooter>
+            </AlertDialogPopup>
+          </AlertDialog>
+        </>
+      }
+    />
   );
 }
