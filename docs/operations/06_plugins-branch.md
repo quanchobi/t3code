@@ -14,7 +14,7 @@ export PATH="$PWD/node_modules/.bin:$PATH"
 node apps/server/dist/bin.mjs serve --port 3774 --base-dir ~/.t3-plugins
 ```
 
-That is a T3 Code with data of its own, for trying things. Without `--base-dir` it uses `~/.t3`, which only one server can use at a time. `main` can be ahead of the newest release. Its first start then upgrades the database, which an older version may not be able to use, so stop T3 Code and copy `~/.t3/userdata` first if you may want to go back. It never updates itself.
+That is a T3 Code with data of its own, for trying things. Without `--base-dir` it uses `~/.t3`, which only one server can use at a time. `main` can be ahead of the newest release, and its first start then upgrades the database. An older version does not start with an upgraded database, so stop T3 Code and copy `~/.t3/userdata` first: going back takes that copy too. It never updates itself.
 
 Plugins change the page this server serves, so open its address in a browser. The released desktop and mobile apps bring their own page, without plugins. The desktop app can use this one: **View → Use Custom Frontend…**, then the path of `apps/web/dist`.
 
@@ -30,7 +30,21 @@ ExecStart=%h/.local/opt/node-v26.15.1-linux-x64/bin/node %h/workspace/dev/t3code
 
 Then run `systemctl --user daemon-reload && systemctl --user restart t3code`. A restart ends the agents that are running. To go back to the release, delete the file and run the same command.
 
-The service runs what was built last, so restart it after each build.
+The service runs what was built last, so restart it after each build. Install and build with the service stopped, since it loads modules from `node_modules` while it runs.
+
+### On Windows
+
+The build needs Microsoft's [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) (x64). T3 Code's file search needs it too, in the release as well.
+
+T3 Code runs as the scheduled task `t3code-<computer>-<user>`. Disable that task but keep it, for going back. Register a copy of it as `t3code-plugins`, with this action:
+
+```
+C:\Windows\System32\conhost.exe --headless "<node.exe>" "<checkout>\apps\server\dist\bin.mjs" serve --port 3773 --no-browser --base-dir "C:\Users\<user>\.t3"
+```
+
+- The task does not read `.t3\service.env`. Add each setting in it as a flag, such as `--lan` for `T3CODE_LAN=true`.
+- Ending the task leaves the server running. To stop it, disable the task, end it, then end the `node.exe` that listens on port 3773.
+- Windows blocks Node.js on the network until someone allows it at the computer. Tailscale's https address works without that.
 
 ## Take upstream's changes
 
