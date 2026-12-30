@@ -66,8 +66,9 @@ export function pluginOverridesPlugin(): Plugin {
     transform(code, id) {
       const file = id.split("?")[0] ?? id;
       if (!file.endsWith(".tsx") || SKIP.test(file) || file.includes("/node_modules/")) return;
-      const src = NodePath.join(root, "src");
-      if (!file.startsWith(src + NodePath.sep)) return;
+      // Vite's paths use "/" on every platform, Windows included.
+      const src = NodePath.posix.join(root, "src");
+      if (!file.startsWith(`${src}/`)) return;
 
       const { program } = parseSync(file, code, { lang: "tsx", sourceType: "module" });
       const moduleId = NodePath.relative(src, file)
